@@ -1,11 +1,13 @@
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -std=c99
 BUILD ?= build
-HOST_PROG := $(BUILD)/cpm
+HOST_BUILD ?= $(BUILD)
+TARGET_BUILD ?= $(BUILD)
+HOST_PROG := $(HOST_BUILD)/cpm
 CORE7_CC ?=
-TARGET_PROG := $(BUILD)/core7-cpm
+TARGET_PROG := $(TARGET_BUILD)/cpm
 
-.PHONY: all host target check clean
+.PHONY: all host target check install clean
 
 all: host
 
@@ -22,6 +24,10 @@ target: cpm.c
 
 check: host
 	@./test.sh $(HOST_PROG)
+
+install: target
+	install -d $(DESTDIR)/usr/bin
+	install -m 0755 $(TARGET_PROG) $(DESTDIR)/usr/bin/cpm
 
 clean:
 	rm -rf $(BUILD)
