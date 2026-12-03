@@ -45,6 +45,22 @@ Recommended target layout:
 Core7 currently generates its local repository at `dist/cpm/repo` and packages
 all selected OpenBSD ports from the main operating-system repository.
 
+The public Core7 binary repository is:
+
+```text
+https://github.com/core7l/core7-packages
+```
+
+Its index and archives are also available under:
+
+```text
+https://raw.githubusercontent.com/core7l/core7-packages/main/
+```
+
+V0.1 still installs an explicitly supplied archive path. Remote index fetch and
+package download are the next client feature; hosting is already separated
+from the developer's local build directory.
+
 ## Roadmap
 
 The next format revision should add signed repository indexes, dependencies,
