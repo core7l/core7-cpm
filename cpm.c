@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -52,6 +53,7 @@ static void
 usage(void)
 {
 	fputs("usage:\n"
+	    "  cpm [--root ROOT] update\n"
 	    "  cpm [--root ROOT] install PACKAGE\n"
 	    "  cpm [--root ROOT] remove NAME\n"
 	    "  cpm [--root ROOT] list\n"
@@ -1010,6 +1012,175 @@ list_packages(const char *root)
 }
 
 static int
+fetch_url(const char *url, const char *dest)
+{
+	pid_t pid;
+	int status;
+
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		if (access("/usr/bin/curl", X_OK) == 0) {
+			char *argv[] = {
+				"curl", "-fsSL", "-o", (char *)dest, (char *)url, NULL
+			};
+			execv("/usr/bin/curl", argv);
+		}
+		if (access("/bin/wget", X_OK) == 0) {
+			char *argv[] = {
+				"wget", "-q", "-O", (char *)dest, (char *)url, NULL
+			};
+			execv("/bin/wget", argv);
+		}
+		{
+			char *argv[] = {
+				"curl", "-fsSL", "-o", (char *)dest, (char *)url, NULL
+			};
+			execvp("curl", argv);
+		}
+		_exit(127);
+	}
+	if (waitpid(pid, &status, 0) < 0)
+		return -1;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int
+read_first_repo(const char *root, char *repo_url, size_t repo_size)
+{
+	char conf[PATH_MAX];
+	char line[PATH_MAX];
+	FILE *f;
+
+	if (path_join(conf, sizeof(conf), root, "etc/cpm/repositories") < 0)
+		return -1;
+	f = fopen(conf, "r");
+	if (f == NULL)
+		return -1;
+	while (fgets(line, sizeof(line), f) != NULL) {
+		size_t len = strlen(line);
+		char *p = line;
+
+		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+		    line[len - 1] == ' ' || line[len - 1] == '\t'))
+			line[--len] = '\0';
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0' || *p == '#')
+			continue;
+		while (strlen(p) > 0 && p[strlen(p) - 1] == '/')
+			p[strlen(p) - 1] = '\0';
+		if (snprintf(repo_url, repo_size, "%s", p) >= (int)repo_size) {
+			fclose(f);
+			return -1;
+		}
+		fclose(f);
+		return 0;
+	}
+	fclose(f);
+	return -1;
+}
+
+static int
+update_repos(const char *root)
+{
+	char repo_url[PATH_MAX];
+	char cache_dir[PATH_MAX];
+	char index_url[PATH_MAX];
+	char index_path[PATH_MAX];
+	char temp_path[PATH_MAX];
+
+	if (read_first_repo(root, repo_url, sizeof(repo_url)) < 0) {
+		fprintf(stderr, "cpm: no repository configured in %s/etc/cpm/repositories\n", root);
+		return 1;
+	}
+	if (path_join(cache_dir, sizeof(cache_dir), root, "var/cache/cpm/packages") < 0 ||
+	    mkdir_p(cache_dir, 0755) < 0) {
+		perror("cpm: cache directory");
+		return 1;
+	}
+	if (path_join(index_path, sizeof(index_path), cache_dir, "INDEX") < 0 ||
+	    snprintf(temp_path, sizeof(temp_path), "%s.tmp", index_path) >= (int)sizeof(temp_path) ||
+	    snprintf(index_url, sizeof(index_url), "%s/INDEX", repo_url) >= (int)sizeof(index_url)) {
+		fprintf(stderr, "cpm: repository path too long\n");
+		return 1;
+	}
+	if (fetch_url(index_url, temp_path) < 0) {
+		(void)unlink(temp_path);
+		fprintf(stderr, "cpm: failed to fetch %s\n", index_url);
+		return 1;
+	}
+	if (rename(temp_path, index_path) < 0) {
+		(void)unlink(temp_path);
+		perror("cpm: INDEX");
+		return 1;
+	}
+	printf("updated %s\n", index_url);
+	return 0;
+}
+
+static int
+install_named_or_path(const char *root, const char *arg)
+{
+	char repo_url[PATH_MAX];
+	char cache_dir[PATH_MAX];
+	char index_path[PATH_MAX];
+	char line[PATH_MAX];
+	char archive_name[PATH_MAX] = "";
+	char archive_url[PATH_MAX];
+	char archive_path[PATH_MAX];
+	FILE *f;
+
+	if (strchr(arg, '/') != NULL || access(arg, F_OK) == 0)
+		return install_package(root, arg);
+
+	if (path_join(cache_dir, sizeof(cache_dir), root, "var/cache/cpm/packages") < 0 ||
+	    path_join(index_path, sizeof(index_path), cache_dir, "INDEX") < 0)
+		return 1;
+	if (access(index_path, R_OK) != 0 && update_repos(root) != 0)
+		return 1;
+
+	f = fopen(index_path, "r");
+	if (f == NULL) {
+		perror("cpm: INDEX");
+		return 1;
+	}
+	while (fgets(line, sizeof(line), f) != NULL) {
+		char name[CPM_MAX_NAME];
+		char version[CPM_MAX_VERSION];
+		char archive[PATH_MAX];
+		unsigned long long size;
+
+		if (line[0] == '#' || line[0] == '\n')
+			continue;
+		if (sscanf(line, "%127s %127s %4095s %llu", name, version, archive, &size) == 4 &&
+		    strcmp(name, arg) == 0) {
+			(void)snprintf(archive_name, sizeof(archive_name), "%s", archive);
+			break;
+		}
+	}
+	fclose(f);
+	if (archive_name[0] == '\0') {
+		fprintf(stderr, "cpm: package %s not found in INDEX\n", arg);
+		return 1;
+	}
+	if (path_join(archive_path, sizeof(archive_path), cache_dir, archive_name) < 0)
+		return 1;
+	if (access(archive_path, R_OK) != 0) {
+		if (read_first_repo(root, repo_url, sizeof(repo_url)) < 0 ||
+		    snprintf(archive_url, sizeof(archive_url), "%s/%s", repo_url, archive_name) >= (int)sizeof(archive_url))
+			return 1;
+		if (fetch_url(archive_url, archive_path) < 0) {
+			(void)unlink(archive_path);
+			fprintf(stderr, "cpm: failed to fetch %s\n", archive_url);
+			return 1;
+		}
+	}
+	return install_package(root, archive_path);
+}
+
+static int
 command_root(int argc, char **argv, const char **root, int *index)
 {
 	*root = "/";
@@ -1050,8 +1221,10 @@ main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	if (strcmp(argv[index], "update") == 0 && index + 1 == argc)
+		return update_repos(root);
 	if (strcmp(argv[index], "install") == 0 && index + 2 == argc)
-		return install_package(root, argv[index + 1]);
+		return install_named_or_path(root, argv[index + 1]);
 	if (strcmp(argv[index], "remove") == 0 && index + 2 == argc)
 		return remove_package(root, argv[index + 1]);
 	if (strcmp(argv[index], "list") == 0 && index + 1 == argc)
