@@ -430,6 +430,29 @@ collect_files(const char *root, const char *relative, struct entry_list *list)
 				closedir(directory);
 				return -1;
 			}
+		} else if (S_ISLNK(st.st_mode)) {
+			/*
+			 * The package format stores regular files only.  Follow
+			 * a link to a regular file and package a copy, which
+			 * keeps multi-call binaries such as dropbearmulti and
+			 * aplay working through their argv[0] names.
+			 */
+			if (stat(path, &st) < 0) {
+				perror(path);
+				closedir(directory);
+				return -1;
+			}
+			if (!S_ISREG(st.st_mode)) {
+				fprintf(stderr,
+				    "cpm: unsupported symlink target %s\n",
+				    child);
+				closedir(directory);
+				return -1;
+			}
+			if (add_entry(list, child, &st) < 0) {
+				closedir(directory);
+				return -1;
+			}
 		} else if (S_ISREG(st.st_mode)) {
 			if (add_entry(list, child, &st) < 0) {
 				closedir(directory);

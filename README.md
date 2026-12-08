@@ -29,6 +29,8 @@ make target CORE7_CC=/path/to/core7/toolchain/scripts/core7-cc
 - Install writes each file to a same-directory temporary file, then renames it.
 - Paths are checked for absolute names, `.` and `..` traversal.
 - Existing files and files owned by another package are not overwritten.
+- Symbolic links are resolved to their regular-file target while packing, so
+  multi-call binaries keep their `argv[0]` names and the format stays simple.
 - Installed state is line-oriented and human-readable; no database dependency.
 - The v0.1 checksum is fast FNV-1a 64-bit. It is for corruption detection,
   not a signature or trust boundary.

@@ -11,12 +11,15 @@ trap 'rm -rf "$TEST_ROOT"' EXIT HUP INT TERM
 mkdir -p "$STAGE/bin" "$REPO" "$ROOT"
 printf '#!/bin/sh\necho cpm-test\n' > "$STAGE/bin/cpm-test"
 chmod 0755 "$STAGE/bin/cpm-test"
+ln -s cpm-test "$STAGE/bin/cpm-link"
 
 "$CPM" pack cpm-test 0.1 "$STAGE" "$REPO/cpm-test.cpm"
 test -s "$REPO/cpm-test.cpm"
 "$CPM" --root "$ROOT" install "$REPO/cpm-test.cpm"
 test -x "$ROOT/bin/cpm-test"
+test -x "$ROOT/bin/cpm-link"
 test "$("$ROOT/bin/cpm-test")" = cpm-test
+test "$("$ROOT/bin/cpm-link")" = cpm-test
 "$CPM" --root "$ROOT" verify cpm-test
 printf 'tamper\n' >> "$ROOT/bin/cpm-test"
 if "$CPM" --root "$ROOT" verify cpm-test >/dev/null 2>&1; then
