@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -1047,6 +1048,118 @@ fetch_url(const char *url, const char *dest)
 }
 
 static int
+valid_sha256(const char *digest)
+{
+	size_t i;
+
+	if (strlen(digest) != 64)
+		return 0;
+	for (i = 0; i < 64; i++) {
+		if (!((digest[i] >= '0' && digest[i] <= '9') ||
+		    (digest[i] >= 'a' && digest[i] <= 'f') ||
+		    (digest[i] >= 'A' && digest[i] <= 'F')))
+			return 0;
+	}
+	return 1;
+}
+
+static int
+verify_sha256_file(const char *path, const char *expected)
+{
+	int output_pipe[2];
+	char output[256];
+	size_t used = 0;
+	ssize_t count;
+	pid_t pid;
+	int status;
+
+	if (!valid_sha256(expected) || pipe(output_pipe) < 0)
+		return -1;
+	pid = fork();
+	if (pid < 0) {
+		close(output_pipe[0]);
+		close(output_pipe[1]);
+		return -1;
+	}
+	if (pid == 0) {
+		char *argv[] = { "sha256sum", (char *)path, NULL };
+
+		close(output_pipe[0]);
+		if (dup2(output_pipe[1], STDOUT_FILENO) < 0)
+			_exit(127);
+		close(output_pipe[1]);
+		execl("/usr/bin/sha256sum", "sha256sum", path, (char *)NULL);
+		execl("/bin/sha256sum", "sha256sum", path, (char *)NULL);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(output_pipe[1]);
+	while (used + 1 < sizeof(output) &&
+	    (count = read(output_pipe[0], output + used,
+	    sizeof(output) - used - 1)) > 0)
+		used += (size_t)count;
+	close(output_pipe[0]);
+	output[used] = '\0';
+	if (waitpid(pid, &status, 0) < 0 ||
+	    !WIFEXITED(status) || WEXITSTATUS(status) != 0 || used < 64)
+		return -1;
+	return strncasecmp(output, expected, 64) == 0 ? 0 : -1;
+}
+
+static int
+verify_signature(const char *file, const char *signature, const char *key)
+{
+	pid_t pid;
+	int status;
+
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		char *argv[] = {
+			"openssl", "dgst", "-sha256", "-verify", (char *)key,
+			"-signature", (char *)signature, (char *)file, NULL
+		};
+
+		execl("/usr/bin/openssl", "openssl", "dgst", "-sha256",
+		    "-verify", key, "-signature", signature, file, (char *)NULL);
+		execl("/bin/openssl", "openssl", "dgst", "-sha256",
+		    "-verify", key, "-signature", signature, file, (char *)NULL);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	if (waitpid(pid, &status, 0) < 0)
+		return -1;
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int
+verify_cached_index(const char *root, const char *index_path,
+    const char *signature_override)
+{
+	char signature[PATH_MAX];
+	char key[PATH_MAX];
+
+	if (getenv("CPM_ALLOW_UNSIGNED_REPOSITORY") != NULL &&
+	    strcmp(getenv("CPM_ALLOW_UNSIGNED_REPOSITORY"), "1") == 0)
+		return 0;
+	if ((signature_override == NULL && path_join(signature, sizeof(signature), root,
+	    "var/cache/cpm/packages/INDEX.sig") < 0) ||
+	    (signature_override != NULL && snprintf(signature, sizeof(signature),
+	    "%s", signature_override) >= (int)sizeof(signature)) ||
+	    path_join(key, sizeof(key), root, "etc/cpm/repository.pub") < 0 ||
+	    access(signature, R_OK) != 0 || access(key, R_OK) != 0) {
+		fprintf(stderr, "cpm: signed repository index and /etc/cpm/repository.pub are required\n");
+		return -1;
+	}
+	if (verify_signature(index_path, signature, key) < 0) {
+		fprintf(stderr, "cpm: repository INDEX signature verification failed\n");
+		return -1;
+	}
+	return 0;
+}
+
+static int
 read_first_repo(const char *root, char *repo_url, size_t repo_size)
 {
 	char conf[PATH_MAX];
@@ -1090,6 +1203,9 @@ update_repos(const char *root)
 	char index_url[PATH_MAX];
 	char index_path[PATH_MAX];
 	char temp_path[PATH_MAX];
+	char signature_url[PATH_MAX];
+	char signature_path[PATH_MAX];
+	char temp_signature[PATH_MAX];
 
 	if (read_first_repo(root, repo_url, sizeof(repo_url)) < 0) {
 		fprintf(stderr, "cpm: no repository configured in %s/etc/cpm/repositories\n", root);
@@ -1102,14 +1218,40 @@ update_repos(const char *root)
 	}
 	if (path_join(index_path, sizeof(index_path), cache_dir, "INDEX") < 0 ||
 	    snprintf(temp_path, sizeof(temp_path), "%s.tmp", index_path) >= (int)sizeof(temp_path) ||
-	    snprintf(index_url, sizeof(index_url), "%s/INDEX", repo_url) >= (int)sizeof(index_url)) {
+	    snprintf(index_url, sizeof(index_url), "%s/INDEX", repo_url) >= (int)sizeof(index_url) ||
+	    path_join(signature_path, sizeof(signature_path), cache_dir, "INDEX.sig") < 0 ||
+	    snprintf(temp_signature, sizeof(temp_signature), "%s.tmp", signature_path) >= (int)sizeof(temp_signature) ||
+	    snprintf(signature_url, sizeof(signature_url), "%s/INDEX.sig", repo_url) >= (int)sizeof(signature_url)) {
 		fprintf(stderr, "cpm: repository path too long\n");
 		return 1;
 	}
+	if (getenv("CPM_ALLOW_UNSIGNED_REPOSITORY") == NULL ||
+	    strcmp(getenv("CPM_ALLOW_UNSIGNED_REPOSITORY"), "1") != 0) {
+		if (fetch_url(signature_url, temp_signature) < 0) {
+			(void)unlink(temp_signature);
+			fprintf(stderr, "cpm: failed to fetch signed repository metadata %s\n", signature_url);
+			return 1;
+		}
+	}
 	if (fetch_url(index_url, temp_path) < 0) {
 		(void)unlink(temp_path);
+		(void)unlink(temp_signature);
 		fprintf(stderr, "cpm: failed to fetch %s\n", index_url);
 		return 1;
+	}
+	if (verify_cached_index(root, temp_path, temp_signature) < 0) {
+		(void)unlink(temp_path);
+		(void)unlink(temp_signature);
+		return 1;
+	}
+	if (getenv("CPM_ALLOW_UNSIGNED_REPOSITORY") == NULL ||
+	    strcmp(getenv("CPM_ALLOW_UNSIGNED_REPOSITORY"), "1") != 0) {
+		if (rename(temp_signature, signature_path) < 0) {
+			(void)unlink(temp_path);
+			(void)unlink(temp_signature);
+			perror("cpm: INDEX.sig");
+			return 1;
+		}
 	}
 	if (rename(temp_path, index_path) < 0) {
 		(void)unlink(temp_path);
@@ -1130,6 +1272,7 @@ install_named_or_path(const char *root, const char *arg)
 	char archive_name[PATH_MAX] = "";
 	char archive_url[PATH_MAX];
 	char archive_path[PATH_MAX];
+	char expected_sha256[65] = "";
 	FILE *f;
 
 	if (strchr(arg, '/') != NULL || access(arg, F_OK) == 0)
@@ -1139,6 +1282,8 @@ install_named_or_path(const char *root, const char *arg)
 	    path_join(index_path, sizeof(index_path), cache_dir, "INDEX") < 0)
 		return 1;
 	if (access(index_path, R_OK) != 0 && update_repos(root) != 0)
+		return 1;
+	if (verify_cached_index(root, index_path, NULL) < 0)
 		return 1;
 
 	f = fopen(index_path, "r");
@@ -1154,7 +1299,8 @@ install_named_or_path(const char *root, const char *arg)
 
 		if (line[0] == '#' || line[0] == '\n')
 			continue;
-		if (sscanf(line, "%127s %127s %4095s %llu", name, version, archive, &size) == 4 &&
+		if (sscanf(line, "%127s %127s %4095s %llu %64s", name, version,
+		    archive, &size, expected_sha256) == 5 &&
 		    strcmp(name, arg) == 0) {
 			(void)snprintf(archive_name, sizeof(archive_name), "%s", archive);
 			break;
@@ -1176,6 +1322,12 @@ install_named_or_path(const char *root, const char *arg)
 			fprintf(stderr, "cpm: failed to fetch %s\n", archive_url);
 			return 1;
 		}
+	}
+	if (!valid_sha256(expected_sha256) ||
+	    verify_sha256_file(archive_path, expected_sha256) < 0) {
+		(void)unlink(archive_path);
+		fprintf(stderr, "cpm: package hash verification failed: %s\n", archive_name);
+		return 1;
 	}
 	return install_package(root, archive_path);
 }
